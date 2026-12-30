@@ -844,6 +844,112 @@ Error: foundry.lock entry `..` does not match an installed Git submodule
     assert_eq!(fs::read_to_string(state).unwrap(), "new\n");
 }
 
+// `foundry.lock` records dependency paths relative to the project root, which is not necessarily
+// the root of the Git repository.
+// <https://github.com/foundry-rs/foundry/issues/19924>
+#[forgetest]
+fn update_supports_projects_nested_in_parent_repository(prj: _, cmd: _) {
+    cmd.git_init();
+
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let source_git = Git::new(source.path());
+    let (first, branch) = source_git.current_rev_branch(source.path()).unwrap();
+    fs::write(source.path().join("source.txt"), "updated dependency source\n").unwrap();
+    source_git.add(["source.txt"]).unwrap();
+    source_git.commit("second revision").unwrap();
+    let second = source_git.head().unwrap();
+
+    let project = add_nested_project(prj.root(), source.path());
+    let dependency = project.join("lib/dep");
+    Git::new(&dependency).checkout(false, &first).unwrap();
+
+    // `forge install` records the dependency relative to the project root.
+    let mut lock = Lockfile::new(&project);
+    lock.insert(
+        PathBuf::from("lib/dep"),
+        DepIdentifier::Branch { name: branch.clone(), rev: first, r#override: false },
+    );
+    lock.write().unwrap();
+    cmd.git_add();
+    cmd.git_commit("add nested project");
+
+    cmd.forge_fuse();
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    cmd.args(["update", "--root"]).arg(&project).assert_success();
+
+    assert_eq!(Git::new(&dependency).head().unwrap(), second);
+    assert_eq!(
+        lockfile_get(&project, Path::new("lib/dep")),
+        Some(DepIdentifier::Branch { name: branch, rev: second, r#override: false })
+    );
+    let lockfile = read_string(&project.join(FOUNDRY_LOCK));
+    assert!(!lockfile.contains("contracts/"), "{lockfile}");
+    assert!(!prj.root().join(FOUNDRY_LOCK).exists());
+}
+
+// `.gitmodules` lives at the root of the repository and records submodules relative to it.
+// <https://github.com/foundry-rs/foundry/issues/19924>
+#[forgetest]
+fn install_branch_in_project_nested_in_parent_repository(prj: _, cmd: _) {
+    cmd.git_init();
+
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let output =
+        Command::new("git").current_dir(source.path()).args(["branch", "v1"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let rev = Git::new(source.path()).head().unwrap();
+
+    let project = prj.root().join("contracts");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("foundry.toml"), "[profile.default]\n").unwrap();
+
+    configure_local_install(&mut cmd, source.path());
+    cmd.args(["install", "--root"]).arg(&project).arg("fixture/parent@branch=v1").assert_success();
+
+    assert_eq!(
+        lockfile_get(&project, Path::new("lib/parent")),
+        Some(DepIdentifier::Branch { name: "v1".to_string(), rev, r#override: false })
+    );
+    let gitmodules = read_string(&prj.root().join(".gitmodules"));
+    assert!(gitmodules.contains("path = contracts/lib/parent"), "{gitmodules}");
+    assert!(gitmodules.contains("branch = v1"), "{gitmodules}");
+}
+
+// A lockfile written by `forge update` must be accepted by the commands that read it.
+// <https://github.com/foundry-rs/foundry/issues/19924>
+#[forgetest]
+fn update_without_lockfile_records_project_relative_paths(prj: _, cmd: _) {
+    cmd.git_init();
+
+    let source = tempfile::tempdir().unwrap();
+    init_local_install_source(source.path());
+    let rev = Git::new(source.path()).head().unwrap();
+
+    let project = add_nested_project(prj.root(), source.path());
+    cmd.git_add();
+    cmd.git_commit("add nested project");
+
+    cmd.forge_fuse();
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    cmd.args(["update", "--root"]).arg(&project).assert_success();
+
+    assert_eq!(
+        lockfile_get(&project, Path::new("lib/dep")),
+        Some(DepIdentifier::Rev { rev, r#override: false })
+    );
+    let lockfile = read_string(&project.join(FOUNDRY_LOCK));
+    assert!(!lockfile.contains("contracts/"), "{lockfile}");
+    assert!(!prj.root().join(FOUNDRY_LOCK).exists());
+
+    // `forge install` keeps the entries that `forge update` wrote.
+    cmd.forge_fuse();
+    cmd.env("GIT_ALLOW_PROTOCOL", "file");
+    cmd.args(["install", "--root"]).arg(&project).assert_success();
+    assert_eq!(read_string(&project.join(FOUNDRY_LOCK)), lockfile);
+}
+
 #[forgetest]
 fn update_rejects_uninitialized_submodule_worktrees(prj: _, cmd: _) {
     cmd.git_init();
@@ -2076,6 +2182,23 @@ dependency source
     );
     assert!(!dep.join("lib/dep/source.txt").exists());
     assert!(!dep.join(".git").exists());
+}
+
+/// Adds a Foundry project in a subdirectory of the repository at `root` with `source` installed as
+/// a dependency, like `forge init --use-parent-git` followed by `forge install`.
+fn add_nested_project(root: &Path, source: &Path) -> PathBuf {
+    let project = root.join("contracts");
+    fs::create_dir_all(project.join("lib")).unwrap();
+    fs::write(project.join("foundry.toml"), "[profile.default]\n").unwrap();
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["-c", "protocol.file.allow=always", "submodule", "add", "--"])
+        .arg(source)
+        .arg("contracts/lib/dep")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    project
 }
 
 fn add_local_submodule(root: &Path, source: &Path) {

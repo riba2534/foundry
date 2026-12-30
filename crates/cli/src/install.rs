@@ -301,9 +301,13 @@ impl DependencyInstallOpts {
                     if git.has_branch(tag_or_branch, &path)?
                         && dep_id.as_ref().is_some_and(|id| id.is_branch())
                     {
-                        // always work with relative paths when directly modifying submodules
-                        git.set_submodule_branch(rel_path, tag_or_branch)?;
+                        // `.gitmodules` lives at the root of the repository and records
+                        // submodules relative to it, which is not necessarily the project root.
                         let root = Git::root_of(git.root)?;
+                        let repository_path = path
+                            .strip_prefix(&root)
+                            .wrap_err("Library directory is not relative to the repository root")?;
+                        git.set_submodule_branch(repository_path, tag_or_branch)?;
                         git.root(&root).add_literal(Path::new(".gitmodules"))?;
                     }
 

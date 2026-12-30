@@ -1,6 +1,6 @@
 use crate::Lockfile;
 use clap::{Parser, ValueHint};
-use eyre::Result;
+use eyre::{Context, Result};
 use foundry_cli::{
     opts::Dependency,
     utils::{Git, LoadConfig},
@@ -31,7 +31,16 @@ impl_figment_convert_basic!(RemoveArgs);
 impl RemoveArgs {
     pub fn run(self) -> Result<()> {
         let config = self.load_config()?;
-        let (root, paths, _) = super::update::dependencies_paths(&self.dependencies, &config)?;
+        let (root, dep_paths, _) = super::update::dependencies_paths(&self.dependencies, &config)?;
+        // Submodules are registered with paths relative to the repository root.
+        let paths = dep_paths
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&root)
+                    .map(Path::to_path_buf)
+                    .wrap_err("Library directory is not relative to the repository root")
+            })
+            .collect::<Result<Vec<_>>>()?;
         let git = Git::new(&root);
         let git_modules = git.git_path(Path::new("modules"))?;
         let mut lockfile = Lockfile::new(&config.root).with_git(&git);
